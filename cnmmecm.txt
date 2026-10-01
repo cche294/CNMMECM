@@ -1,0 +1,448 @@
+################################################################################
+#The cnmmecm function is the combination of the CNM and modified ECM algorithms.
+################################################################################
+#It takes a matrix argument: 
+#-- the first column contains cluster IDs
+#-- the second column contains survival times
+#-- the third column contains causes of events
+#-- the remaining columns contain values of covariates
+################################################################################
+#Example:
+#library(frailtyHL); data(bladder)
+#cnmmecm(cbind(bladder$center, bladder$surtime, bladder$status, bladder$CHEMO, bladder$AGE))
+################################################################################
+library(lsei)
+library(survival)
+################################################################################
+initial = function(x) UseMethod("initial")
+logd = function(x, alpha, beta, rho, pt, which) UseMethod("logd")
+logdem = function(x, alpha, beta, rho, pt) UseMethod("logdem")
+rangegrid = function(x, alpha, beta, pt) UseMethod("rangegrid")
+################################################################################
+cnmmecm = function(x, init = NULL, maxiter = 200, tol = 1e-9) {
+  if(!is(x, "cr")) x = as.cr(x)
+  if(is.null(init)) init = initial(x) else init = init
+  alpha = init$alpha
+  beta = init$beta 
+  mix = init$mix
+  rho = init$rho
+  ll1 = -Inf
+  convergence = 1  
+  for(i in 1:maxiter) { 
+    l = logd(x, alpha, beta, rho, mix$pt)$ld     
+    ma = apply(l, 1, max)    
+    dmix = drop(exp(l - ma) %*% mix$pr)  
+    rng = rangegrid(x, alpha, beta, mix$pt)
+    gridpoints = sort(c(seq(rng[1] - 0.1, rng[2] + 0.1, length = 100), log(seq(1e-5, 1 - 1e-5, length = 100))))
+    g = maxgrad(x, alpha, beta, rho, dmix, ma, grid = gridpoints, tol = -Inf)
+    mix = dden(c(mix$pt, g$pt), c(mix$pr, rep(0, length(g$pt))))
+    lpt = logd(x, alpha, beta, rho, mix$pt)$ld
+    dpt = exp(lpt - ma)
+    a = cbind(dpt / dmix - 2)
+    r = nnls(rbind(a, rep(1, length(mix$pt))), c(rep(0, nrow(a)), 1))
+    sol = r$x / sum(r$x)
+    r = lsch(x, alpha, beta, rho, mix, dden(mix$pt, sol))
+    mix = collapse(x, alpha, beta, rho, r$mix)  
+    r = mecm(x, alpha, beta, rho, mix)
+    alpha = r$alpha 
+    beta = r$beta
+    rho = r$rho
+    mix = r$mix
+    if(r$ll >= ll1 && r$ll <= ll1 + tol){convergence = 0; break}  
+    ll1 = r$ll
+  }
+  adj = sum(mix$pt * mix$pr)
+  alpha = list(alpha[[1]] * exp(adj), alpha[[2]] * exp(rho * adj))
+  mix$pt = mix$pt - adj
+  l = logd(x, alpha, beta, rho, mix$pt)$ld      
+  ma = apply(l, 1, max) 
+  dmix = drop(exp(l - ma) %*% mix$pr)    
+  ll = sum(log(dmix) + ma)
+  gridpoints = seq(min(mix$pt) - 0.15, max(mix$pt) + 0.15, length = 200) 
+  gradient = grad(x, alpha, gridpoints, beta, rho, dmix, ma)$d0
+  max.gradient = max(gradient) 
+  if(max.gradient < 0) max.gradient = max(grad(x, alpha, mix$pt, beta, rho, dmix, ma)$d0)
+  return(list(beta = beta, rho = rho, mix.dist = mix, alpha = alpha, num.iterations = i, ll = ll, max.gradient = max.gradient, convergence = convergence))              
+} 
+################################################################################
+maxgrad = function(x, alpha, beta, rho, dmix, ma, grid = 100, tol = -Inf, maxiter = 100) {
+  np = length(grid) 
+  dg = grad(x, alpha, grid, beta, rho, dmix, ma, order = 1)$d1  
+  jmax = (1:(np - 1))[dg[1:(np - 1)] > 0 & dg[2:np] < 0]   
+  if(length(jmax) < 1) return
+  pt = (grid[jmax] + grid[jmax + 1]) * .5
+  left = grid[jmax]
+  right = grid[jmax + 1]
+  pt.old = left  
+  if(length(pt) != 0) {
+    for(i in 1:maxiter) {   
+      step = pt - pt.old
+      d1.old = grad(x, alpha, pt.old, beta, rho, dmix, ma, order = 1)$d1
+      pt.old = pt 
+      d1 = grad(x, alpha, pt, beta, rho, dmix, ma, order = 1)$d1        
+      left[d1 > 0] = pt[d1 > 0]
+      right[d1 < 0] = pt[d1 < 0]
+      pt = pt - (d1 * step)/(d1 - d1.old)
+      j = is.na(pt) | pt < left | pt > right
+      pt[j] = (left[j] + right[j]) * .5
+      if(max(abs(pt - pt.old)) <= 1e-14 * diff(range(grid))) break
+    }
+  }
+  else i = 0
+  if(dg[np] >= 0) pt = c(pt, grid[np])
+  if(dg[1] <= 0) pt = c(grid[1], pt)  
+  if(length(pt) == 0) stop("no new support point found")
+  g = grad(x, alpha, pt, beta, rho, dmix, ma, order = 0)$d0
+  names(pt) = names(g) = NULL
+  j = g >= tol
+  return(list(pt = pt[j], grad = g[j], num.iterations = i))
+}
+################################################################################
+grad = function(x, alpha, pt, beta, rho, dmix, ma, order = 0) {
+  if(is.dden(dmix)) {
+    l = logd(x, alpha, beta, rho, dmix$pt)$ld
+    ma = apply(l, 1, max)
+    dmix = drop(exp(l - ma) %*% dmix$pr)
+  }    
+  g = vector("list", 2)
+  names(g) = c("d0", "d1") 
+  dl = logd(x, alpha, beta, rho, pt, which = c(1, order))
+  dpt = exp(dl$ld - ma)
+  if(order == 0) g$d0 = colSums(dpt / dmix) - length(attr(x, "id"))
+  if(order == 1) {
+    gd1 = dpt * dl$dt1 / dmix
+    gd1[is.nan(gd1)] = 0
+    g$d1 = colSums(gd1)   
+  }
+  g
+}
+################################################################################
+lsch = function(x, alpha, beta, rho, mix1, mix2, c1 = 0.33) {
+  l = logd(x, alpha, beta, rho, mix1$pt)$ld     
+  ma = apply(l, 1, max)    
+  dpt = exp(l - ma)  
+  dmix = drop(dpt %*% mix1$pr) 
+  ll1 = sum(log(dmix) + ma)
+  k = length(mix1$pr)
+  dp = colSums(dpt / dmix)
+  g1 = dp[-k] - dp[k] 
+  d1 = mix2$pr[-k] - mix1$pr[-k]
+  g1d1c1 = sum(g1 * d1) * c1
+  epsilon = 1
+  repeat {
+    mix = dden((1 - epsilon) * mix1$pt + epsilon * mix2$pt, (1 - epsilon) * mix1$pr + epsilon * mix2$pr)
+    ll = loglik(x, alpha, beta, rho, mix)
+    if(ll >= ll1 + epsilon * g1d1c1) break
+    if(epsilon < 1e-12) {print("Error: Line search failed"); break}
+    epsilon = 0.5 * epsilon
+  }
+  return(list(mix = mix))
+}
+################################################################################
+loglik = function(x, alpha, beta, rho, mix) {
+  ld = sweep(logd(x, alpha, beta, rho, mix$pt)$ld, 2, log(mix$pr), "+") 
+  ma = apply(ld, 1, max)
+  ll = sum(log(rowSums(exp(ld - ma))) + ma)
+  ll
+}
+################################################################################
+collapse = function(x, alpha, beta, rho, mix) {
+  mix = sort.dden(mix)
+  j = mix$pr == 0
+  if(any(j)) mix = dden(mix$pt[!j], mix$pr[!j])
+  loglikc = loglik(x, alpha, beta, rho, mix)
+  if(any(mix$pr <= 1e-3)) {
+    j = mix$pr > 1e-3
+    mixt = mix
+    mixt$pt = mixt$pt[j]
+    mixt$pr = mixt$pr[j] / sum(mix$pr[j])
+    loglikt = loglik(x, alpha, beta, rho, mixt)
+    if(loglikt + 1e-12 >= loglikc) mix = mixt                                           
+  }
+  repeat {
+    if(length(mix$pt) == 1) break
+    prec = min(diff(mix$pt))
+    mixt = unique(mix, prec = c(prec, 0)) 
+    loglikt = loglik(x, alpha, beta, rho, mixt)
+    if(loglikt + 1e-12 >= loglikc) mix = mixt else break                                
+  }
+  mix
+}
+################################################################################
+bfgs = function(para, x, alpha, beta, pik, maxiter = 100, tol = 1e-8) {
+  r = ll.grad(para, x, alpha, beta, pik)
+  D = diag(-1, nrow = length(para))
+  for(i in 1:maxiter) {
+    old.r = r
+    grad1 = old.r$grad
+    para1 = old.r$para
+    para2 = drop(para1 - D %*% grad1)
+    r = linesch(para1, para2, old.r, x, alpha, beta, pik)
+    d = r$para - para1
+    if(max(abs(d)) <= tol) break
+    g = r$grad - grad1
+    dg = sum(d * g)
+    if(dg >= 0) print("dg >= 0")
+    D = D + (1 + drop(t(g) %*% D %*% g) / dg) * outer(d, d) / dg - (outer(d, g) %*% D + D %*% outer(g, d)) / dg
+  }
+  r$para
+}
+################################################################################
+linesch = function(para1, para2, old.r, x, alpha, beta, pik, c1 = 1e-4, c2 = 1 - c1, tol = 1e-8) {
+  d = para2 - para1
+  g1d = sum(old.r$grad * d)
+  g1dc1 = g1d * c1
+  g1dc2 = g1d * c2
+  epsilon = 1 
+  b = Inf
+  repeat {
+    if(prod(((1 - epsilon) * para1 + epsilon * para2)[1:2]) < 700) break
+    epsilon = 0.95 * epsilon
+    b = epsilon
+  }
+  a = 0
+  repeat {
+    r = ll.grad((1 - epsilon) * para1 + epsilon * para2, x, alpha, beta, pik)
+    if(r$ll < old.r$ll + epsilon * g1dc1) b = epsilon
+    else if(sum(r$grad * d) > g1dc2) a = epsilon
+    else break
+    if(b <= a + tol) break
+    epsilon = ifelse(b == Inf, 2 * a,  0.5 * (a + b))
+  }
+  return(list(para = r$para, grad = r$grad, ll = r$ll))
+}
+################################################################################
+ll.grad = function(para, x, alpha, beta, pik) { 
+  g = attr(x, "g")
+  d1 = attr(x, "d1")  
+  d2 = attr(x, "d2") 
+  id = attr(x, "id")
+  ng = length(id)
+  rho = para[1]
+  pt = para[-1]
+  delta1 = t(pik) * pt
+  delta2 = t(pik) * exp(pt)
+  delta3 = t(pik) * exp(rho * pt)
+  gamma1 = colSums(delta1)
+  gamma2 = colSums(delta2)
+  gamma3 = colSums(delta3)
+  gamma4 = colSums(delta3 * pt)
+  ds = rowSums(cbind(d1, rho * d2))
+  cumhaz1 = colSums(attr(x, "trs1") * alpha[[1]])
+  cumhaz2 = colSums(attr(x, "trs2") * alpha[[2]])
+  nlsurv = cbind(cumhaz1, cumhaz2) * exp(attr(x, "xij") %*% beta)
+  ld = cbind(d2, ds, -nlsurv)
+  dl = matrix(nrow = ng, ncol = 4)
+  for(i in 1:ng) dl[i, ] = colSums(ld[g == id[i], , drop = FALSE])
+  ldgamma = dl * cbind(gamma1, gamma1, gamma2, gamma3)
+  ll = sum(ldgamma[, -1]) 
+  grad = c(sum(ldgamma[, 1] + dl[, 4] * gamma4), colSums(dl[, 2] * pik + dl[, 3] * t(delta2) + rho * dl[, 4] * t(delta3)))
+  return(list(ll = ll, grad = grad, para = para))
+}
+################################################################################
+mecm = function(x, alpha, beta, rho, mix, maxiter = 5) {
+  for(i in 1:maxiter) { 
+    pr = mix$pr
+    pt = mix$pt
+    l = logdem(x, alpha, beta, rho, pt) 
+    ma = apply(l, 1, max)    
+    dpt = exp(l - ma)
+    dmix = drop(dpt %*% pr) 
+    pik = sweep(dpt / dmix, 2, pr, "*") 
+    r = bfgs(c(rho, pt), x, alpha, beta, pik)
+    rho = r[1]
+    pt = r[-1]
+    pr = colMeans(pik)
+    mix = dden(pt, pr)   
+    adj = sum(mix$pt * mix$pr)
+    mix$pt = mix$pt - adj
+    gamma1 = rep(log(colSums(t(pik) * exp(pt))), attr(x, "ni"))
+    gamma2 = rep(log(colSums(t(pik) * exp(rho * pt))), attr(x, "ni"))
+    gamma = cbind(gamma1, gamma2)
+    beta1 = as.numeric(coef(coxph(Surv(y, d1) ~ . + offset(gamma1), data = attr(x, "data1"), method = "breslow", control = coxph.control(iter.max = 100))))  
+    beta2 = as.numeric(coef(coxph(Surv(y, d2) ~ . + offset(gamma2), data = attr(x, "data2"), method = "breslow", control = coxph.control(iter.max = 100))))  
+    beta = cbind(beta1, beta2)  
+    lambda = exp(attr(x, "xij") %*% beta + gamma) 
+    alpha1 = attr(x, "dm1") / colSums(attr(x, "rs1") * lambda[, 1]) * exp(adj)
+    alpha2 = attr(x, "dm2") / colSums(attr(x, "rs2") * lambda[, 2]) * exp(rho * adj) 
+    alpha = list(alpha1, alpha2)
+  }
+  ll = loglik(x, alpha, beta, rho, mix)
+  return(list(alpha = alpha, beta = beta, rho = rho, mix = mix, ll = ll))
+} 
+################################################################################
+as.cr = function(x) {
+  nx = nrow(x)
+  x = x[order(x[, 1]), ]
+  g = x[, 1, drop = TRUE]
+  y = x[, 2, drop = TRUE]
+  d = x[, 3, drop = TRUE]
+  xij = x[, -(1:3), drop = FALSE]
+  d1 = d2 = rep(0, nx)
+  id1 = d == 1
+  id2 = d == 2
+  d1[id1] = 1
+  d2[id2] = 1
+  y1 = sort(unique(y[id1]))
+  y2 = sort(unique(y[id2]))
+  yi1 = outer(y, y1, ">=")  
+  yi2 = outer(y, y2, ">=") 
+  ind1 = d1 * outer(y, y1, "==")
+  ind2 = d2 * outer(y, y2, "==") 
+  x = cbind(g, y, d, d1, d2, xij)
+  ni = tabulate(g)
+  attr(x, "g") = g 
+  attr(x, "d") = d 
+  attr(x, "d1") = d1 
+  attr(x, "d2") = d2
+  attr(x, "xij") = xij
+  attr(x, "nx") = nx
+  attr(x, "ind1") = t(ind1) 
+  attr(x, "ind2") = t(ind2) 
+  attr(x, "dm1") = colSums(ind1)
+  attr(x, "dm2") = colSums(ind2)
+  attr(x, "rs1") = yi1
+  attr(x, "rs2") = yi2
+  attr(x, "trs1") = t(yi1)
+  attr(x, "trs2") = t(yi2)
+  attr(x, "id") = unique(g)
+  attr(x, "ni") = ni[ni != 0]  
+  dimnames(x) = list(NULL, c("g", "y", "d", "d1", "d2", paste("x", 1:(ncol(x) - 5), sep = ""))) 
+  xdf = data.frame(x)
+  attr(x, "data0") = xdf[, -c(1, 4, 5)]
+  attr(x, "data1") = xdf[, -c(1, 3, 5)]
+  attr(x, "data2") = xdf[, -c(1, 3, 4)]
+  class(x) = "cr"
+  x  
+}  
+################################################################################
+initial.cr = function(x) {  
+  rho = 0
+  mix = dden(seq(-10, 10, length = 501))
+  beta = sapply(1:2, function(k) coxph(Surv(y, d == k) ~ ., data = attr(x, "data0"))$coef)
+  lambda = exp(attr(x, "xij") %*% beta) 
+  alpha1 = attr(x, "dm1") / colSums(attr(x, "rs1") * lambda[, 1]) 
+  alpha2 = attr(x, "dm2") / colSums(attr(x, "rs2") * lambda[, 2])  
+  alpha = list(alpha1, alpha2) 
+  return(list(alpha = alpha, beta = beta, mix = mix, rho = rho))  
+}
+################################################################################
+logd.cr = function(x, alpha, beta, rho, pt, which = c(1, 0)) { 
+  g = attr(x, "g")
+  d1 = attr(x, "d1")  
+  d2 = attr(x, "d2") 
+  id = attr(x, "id")
+  ng = length(id)
+  npt = length(pt) 
+  nx = attr(x, "nx")
+  pts = rep(pt, each = nx)
+  dim(pts) = c(nx, npt)
+  ds = rowSums(cbind(d1, rho * d2))
+  xbeta = attr(x, "xij") %*% beta
+  dxbeta = c(d1, d2) * xbeta
+  dhaz1 = colSums(attr(x, "ind1") * log(alpha[[1]]))
+  dhaz2 = colSums(attr(x, "ind2") * log(alpha[[2]]))
+  dhaz = cbind(dhaz1, dhaz2)
+  cumhaz1 = colSums(attr(x, "trs1") * alpha[[1]])
+  cumhaz2 = colSums(attr(x, "trs2") * alpha[[2]])
+  nlsurv = cbind(cumhaz1, cumhaz2) * exp(xbeta)
+  dl = vector("list", 2)
+  names(dl) = c("ld", "dt1")  
+  if(which[1]) {
+    ld = rowSums(dhaz + dxbeta) + ds * pts - nlsurv[, 1] * exp(pts) - nlsurv[, 2] * exp(rho * pts)
+    dl$ld = matrix(nrow = ng, ncol = npt)
+    for(i in 1:ng) dl$ld[i, ] = colSums(ld[g == id[i], , drop = FALSE])
+  }
+  if(which[2]) {
+    dt1 = ds - nlsurv[, 1] * exp(pts) - rho * nlsurv[, 2] * exp(rho * pts)
+    dl$dt1 = matrix(nrow = ng, ncol = npt)
+    for(i in 1:ng) dl$dt1[i, ] = colSums(dt1[g == id[i], , drop = FALSE])
+  }
+  dl
+}
+################################################################################
+logdem.cr = function(x, alpha, beta, rho, pt) {  
+  g = attr(x, "g")
+  id = attr(x, "id")
+  ng = length(id)
+  npt = length(pt) 
+  nx = attr(x, "nx")
+  pts = rep(pt, each = nx)
+  dim(pts) = c(nx, npt)
+  ds = rowSums(cbind(attr(x, "d1"), rho * attr(x, "d2")))
+  cumhaz1 = colSums(attr(x, "trs1") * alpha[[1]])
+  cumhaz2 = colSums(attr(x, "trs2") * alpha[[2]])
+  nlsurv = cbind(cumhaz1, cumhaz2) * exp(attr(x, "xij") %*% beta)
+  ld = ds * pts - nlsurv[, 1] * exp(pts) - nlsurv[, 2] * exp(rho * pts)
+  dl = matrix(nrow = ng, ncol = npt)
+  for(i in 1:ng) dl[i, ] = colSums(ld[g == id[i], , drop = FALSE])
+  dl
+}
+################################################################################
+rangegrid.cr = function(x, alpha, beta, pt) {
+  g = attr(x, "g")
+  id = attr(x, "id")
+  ni = attr(x, "ni")
+  exptheta = c()
+  cumhaz1 = colSums(attr(x, "trs1") * alpha[[1]])
+  cumhaz2 = colSums(attr(x, "trs2") * alpha[[2]])
+  nlsurv = rowSums(cbind(cumhaz1, cumhaz2) * exp(attr(x, "xij") %*% beta)) 
+  for(i in 1:length(id)) exptheta[i] = ni[i] / sum(nlsurv[g == id[i]]) 
+  range(log(exptheta), range(pt))
+}         
+################################################################################
+dden = function(pt, pr = 1) {
+  if (is.null(pt)) d = list(pt = NULL, pr = NULL)
+  else {
+    k = max(length(pt), length(pr), na.rm = TRUE)
+    pt = rep(pt, length = k)
+    if(is.null(pr)) pr = rep(1, length(pt)) else pr = rep(pr, length = k)
+    d = list(pt = pt, pr = pr / sum(pr))
+  }
+  class(d) = "dden"
+  d
+}
+
+is.null.dden = function (d) is.null(d$pt)
+is.dden = function (d) any(class(d) == "dden")
+
+print.dden = function (d, ...) {
+  if (is.null(d)) b = matrix(nrow = 0, ncol = 2)
+  else b = cbind(d$pt, d$pr)
+  dimnames(b) = list(NULL, c("pt", "pr"))
+  print(b, ...)
+}
+
+sort.dden = function(d) {
+  if(is.null(d)) return(d)
+  index = order(d$pt)
+  d$pt = d$pt[index]
+  d$pr = d$pr[index]
+  d
+}
+
+is.unsorted.dden = function(d) is.unsorted(d$pt)
+
+unique.dden = function(d, prec = 0) {  
+  if(length(d$pt) == 1) return(d)
+  if(is.unsorted.dden(d)) d = sort.dden(d)
+  prec = rep(prec, len=2)    
+  if (all(prec < 0)) return(d)
+  pt2 = pt = d$pt
+  pr2 = pr = d$pr
+  j  = pr <= prec[2]
+  pt = pt[!j]
+  pr = pr[!j]
+  index = 0  
+  repeat {      
+    if(length(pt) == 0) break
+    j = abs(pt[1] - pt) <=  prec[1] 
+    index = index + 1
+    pt2[index] = weighted.mean(pt[j], pr[j])
+    pr2[index] = sum( pr[j] )  
+    pt = pt[!j]
+    pr = pr[!j]
+  }
+  dden(pt = pt2[1:index], pr = pr2[1:index])
+}
+################################################################################
